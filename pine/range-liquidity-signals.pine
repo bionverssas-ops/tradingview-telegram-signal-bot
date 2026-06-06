@@ -1,0 +1,168 @@
+//@version=5
+indicator("Range Liquidity Signals", overlay=true, timeframe="", timeframe_gaps=true)
+
+// Recommended timeframe: 15m. Compatible with 5m, 15m, and 1h.
+
+secret = input.string("ProfitScanSecret2026", "Webhook Secret")
+rangeLength = input.int(80, "Range Length", minval=20)
+midBufferPercent = input.float(6.0, "Avoid Mid Range Buffer (%)", minval=1.0, maxval=25.0, step=0.5)
+showSignals = input.bool(true, "Show Signals")
+
+emaFast = ta.ema(close, 10)
+emaSlow = ta.ema(close, 55)
+rsi = ta.rsi(close, 14)
+
+// Use the previous range so the current candle can sweep it.
+rangeHigh = ta.highest(high[1], rangeLength)
+rangeLow = ta.lowest(low[1], rangeLength)
+midRange = (rangeHigh + rangeLow) / 2.0
+rangeSize = math.max(rangeHigh - rangeLow, syminfo.mintick)
+midBuffer = rangeSize * (midBufferPercent / 100.0)
+
+isDiscount = close < midRange
+isPremium = close > midRange
+nearMid = math.abs(close - midRange) <= midBuffer
+
+body = math.abs(close - open)
+candleRange = math.max(high - low, syminfo.mintick)
+strongBody = body / candleRange >= 0.55
+strongBullish = close > open and strongBody and close > high - candleRange * 0.25
+strongBearish = close < open and strongBody and close < low + candleRange * 0.25
+
+longSweep = low < rangeLow and close > rangeLow
+shortSweep = high > rangeHigh and close < rangeHigh
+
+longMomentum = emaFast > emaSlow or ta.crossover(emaFast, emaSlow) or close > emaFast and close > open
+shortMomentum = emaFast < emaSlow or ta.crossunder(emaFast, emaSlow) or close < emaFast and close < open
+
+longSignal = barstate.isconfirmed and longSweep and isDiscount and not nearMid and (rsi < 35 or strongBullish) and longMomentum
+shortSignal = barstate.isconfirmed and shortSweep and isPremium and not nearMid and (rsi > 65 or strongBearish) and shortMomentum
+
+longEntry = close
+longSl = low
+longTp1 = midRange
+longTp2 = rangeHigh
+longRisk = math.max(longEntry - longSl, syminfo.mintick)
+longReward = math.max(longTp1 - longEntry, syminfo.mintick)
+longRr = longReward / longRisk
+
+shortEntry = close
+shortSl = high
+shortTp1 = midRange
+shortTp2 = rangeLow
+shortRisk = math.max(shortSl - shortEntry, syminfo.mintick)
+shortReward = math.max(shortEntry - shortTp1, syminfo.mintick)
+shortRr = shortReward / shortRisk
+
+plot(rangeHigh, "Range High", color=color.new(color.red, 0), linewidth=2, style=plot.style_linebr)
+plot(midRange, "Mid Range", color=color.new(color.gray, 0), linewidth=1, style=plot.style_linebr)
+plot(rangeLow, "Range Low", color=color.new(color.green, 0), linewidth=2, style=plot.style_linebr)
+plot(emaFast, "EMA 10", color=color.new(color.aqua, 0), linewidth=2)
+plot(emaSlow, "EMA 55", color=color.new(color.orange, 0), linewidth=2)
+
+plotshape(showSignals and longSignal, title="LONG Signal", style=shape.labelup, text="LONG", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.small)
+plotshape(showSignals and shortSignal, title="SHORT Signal", style=shape.labeldown, text="SHORT", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.small)
+
+var string activeSide = ""
+var float activeEntry = na
+var float activeSl = na
+var float activeTp1 = na
+var float activeTp2 = na
+var float activeRr = na
+var bool activeTp1Done = false
+
+isActiveLong = activeSide == "LONG"
+isActiveShort = activeSide == "SHORT"
+
+longTp1Hit = barstate.isconfirmed and isActiveLong and not activeTp1Done and high >= activeTp1
+shortTp1Hit = barstate.isconfirmed and isActiveShort and not activeTp1Done and low <= activeTp1
+longTp2Hit = barstate.isconfirmed and isActiveLong and high >= activeTp2
+shortTp2Hit = barstate.isconfirmed and isActiveShort and low <= activeTp2
+longSlHit = barstate.isconfirmed and isActiveLong and low <= activeSl
+shortSlHit = barstate.isconfirmed and isActiveShort and high >= activeSl
+
+exitLong = barstate.isconfirmed and isActiveLong and not longSlHit and not longTp2Hit and (shortSignal or close < emaFast and rsi > 55 or close >= midRange and strongBearish)
+exitShort = barstate.isconfirmed and isActiveShort and not shortSlHit and not shortTp2Hit and (longSignal or close > emaFast and rsi < 45 or close <= midRange and strongBullish)
+
+plotshape(showSignals and longTp1Hit, title="LONG TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showSignals and shortTp1Hit, title="SHORT TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showSignals and longTp2Hit, title="LONG TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showSignals and shortTp2Hit, title="SHORT TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showSignals and longSlHit, title="LONG SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showSignals and shortSlHit, title="SHORT SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showSignals and exitLong, title="EXIT LONG", style=shape.labeldown, text="EXIT", color=color.new(color.yellow, 0), textcolor=color.black, location=location.abovebar, size=size.tiny)
+plotshape(showSignals and exitShort, title="EXIT SHORT", style=shape.labelup, text="EXIT", color=color.new(color.yellow, 0), textcolor=color.black, location=location.belowbar, size=size.tiny)
+
+priceString(value) =>
+    str.tostring(value, format.mintick)
+
+numberString(value) =>
+    str.tostring(value, "#.##")
+
+buildPayload(signalType, side, entry, sl, tp1, tp2, exitPrice, rr, reason) =>
+    "{" +
+      "\"secret\":\"" + secret + "\"," +
+      "\"symbol\":\"" + syminfo.ticker + "\"," +
+      "\"timeframe\":\"" + timeframe.period + "\"," +
+      "\"type\":\"" + signalType + "\"," +
+      "\"side\":\"" + side + "\"," +
+      "\"entry\":\"" + priceString(entry) + "\"," +
+      "\"sl\":\"" + priceString(sl) + "\"," +
+      "\"tp1\":\"" + priceString(tp1) + "\"," +
+      "\"tp2\":\"" + priceString(tp2) + "\"," +
+      "\"exit\":\"" + priceString(exitPrice) + "\"," +
+      "\"rr\":\"" + numberString(rr) + "\"," +
+      "\"reason\":\"" + reason + "\"" +
+    "}"
+
+if longSignal
+    activeSide := "LONG"
+    activeEntry := longEntry
+    activeSl := longSl
+    activeTp1 := longTp1
+    activeTp2 := longTp2
+    activeRr := longRr
+    activeTp1Done := false
+    alert(buildPayload("ENTRY_LONG", "LONG", longEntry, longSl, longTp1, longTp2, longEntry, longRr, "Liquidity sweep below range low, discount reclaim, RSI or bullish impulse, momentum recovery."), alert.freq_once_per_bar_close)
+
+if shortSignal
+    activeSide := "SHORT"
+    activeEntry := shortEntry
+    activeSl := shortSl
+    activeTp1 := shortTp1
+    activeTp2 := shortTp2
+    activeRr := shortRr
+    activeTp1Done := false
+    alert(buildPayload("ENTRY_SHORT", "SHORT", shortEntry, shortSl, shortTp1, shortTp2, shortEntry, shortRr, "Liquidity sweep above range high, premium rejection, RSI or bearish impulse, momentum loss."), alert.freq_once_per_bar_close)
+
+if longTp1Hit
+    activeTp1Done := true
+    alert(buildPayload("TP1_HIT", "LONG", activeEntry, activeSl, activeTp1, activeTp2, activeTp1, activeRr, "LONG TP1 reached at mid range."), alert.freq_once_per_bar_close)
+
+if shortTp1Hit
+    activeTp1Done := true
+    alert(buildPayload("TP1_HIT", "SHORT", activeEntry, activeSl, activeTp1, activeTp2, activeTp1, activeRr, "SHORT TP1 reached at mid range."), alert.freq_once_per_bar_close)
+
+if longTp2Hit
+    alert(buildPayload("TP2_HIT", "LONG", activeEntry, activeSl, activeTp1, activeTp2, activeTp2, activeRr, "LONG TP2 reached at opposite range extreme."), alert.freq_once_per_bar_close)
+    activeSide := ""
+
+if shortTp2Hit
+    alert(buildPayload("TP2_HIT", "SHORT", activeEntry, activeSl, activeTp1, activeTp2, activeTp2, activeRr, "SHORT TP2 reached at opposite range extreme."), alert.freq_once_per_bar_close)
+    activeSide := ""
+
+if longSlHit
+    alert(buildPayload("SL_HIT", "LONG", activeEntry, activeSl, activeTp1, activeTp2, activeSl, activeRr, "LONG stop loss touched after liquidity setup failed."), alert.freq_once_per_bar_close)
+    activeSide := ""
+
+if shortSlHit
+    alert(buildPayload("SL_HIT", "SHORT", activeEntry, activeSl, activeTp1, activeTp2, activeSl, activeRr, "SHORT stop loss touched after liquidity setup failed."), alert.freq_once_per_bar_close)
+    activeSide := ""
+
+if exitLong
+    alert(buildPayload("EXIT_LONG", "LONG", activeEntry, activeSl, activeTp1, activeTp2, close, activeRr, "Suggested LONG exit due to momentum loss or bearish reversal near range objective."), alert.freq_once_per_bar_close)
+    activeSide := ""
+
+if exitShort
+    alert(buildPayload("EXIT_SHORT", "SHORT", activeEntry, activeSl, activeTp1, activeTp2, close, activeRr, "Suggested SHORT exit due to momentum recovery or bullish reversal near range objective."), alert.freq_once_per_bar_close)
+    activeSide := ""

@@ -1,0 +1,20 @@
+{
+  "name": "tradingview-telegram-signal-bot-server",
+  "version": "1.0.0",
+  "description": "TradingView webhook receiver that forwards informational signals to Telegram.",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.9"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
