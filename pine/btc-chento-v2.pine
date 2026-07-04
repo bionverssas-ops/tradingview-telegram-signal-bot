@@ -1,0 +1,455 @@
+//@version=5
+indicator("BTC Chento V2 Liquidity Signals", overlay=true, max_labels_count=500, max_boxes_count=100, max_lines_count=100)
+
+// Independent BTCUSDT.P 15m liquidity model with 1H trend confirmation.
+// Flow: liquidity sweep -> MSS -> mandatory pullback -> confirmation candle -> alert().
+
+secret = input.string("ProfitScanSecret2026", "Webhook Secret")
+requireHTFTrend = input.bool(false, "Require 1H Trend Filter")
+requireMSS = input.bool(true, "Require MSS")
+requirePullback = input.bool(true, "Require Pullback")
+pullbackMode = input.string("Flexible", "Pullback Mode", options=["Strict", "Flexible", "Shallow"])
+allowMssCandlePullback = input.bool(true, "Allow MSS Candle Pullback")
+shallowPullbackPercent = input.float(0.25, "Shallow Pullback Percent", minval=0.1, maxval=0.5, step=0.05)
+slMode = input.string("Pullback", "SL Mode", options=["Sweep", "Pullback"])
+sendSetupAlerts = input.bool(false, "Send Setup Alerts")
+sendSweepAlerts = input.bool(false, "Send Sweep Alerts")
+htfTimeframe = input.timeframe("60", "HTF Confirmation")
+emaFastLength = input.int(50, "HTF EMA 50", minval=1, maxval=500)
+emaSlowLength = input.int(200, "HTF EMA 200", minval=1, maxval=500)
+swingLength = input.int(4, "Swing Length", minval=2, maxval=20)
+equalTolerancePercent = input.float(0.05, "Equal High/Low Tolerance (%)", minval=0.01, maxval=1.0, step=0.01)
+setupExpiryBars = input.int(24, "Setup Expiry Bars", minval=10, maxval=200)
+mssTimeoutBars = input.int(8, "MSS Timeout Bars", minval=2, maxval=30)
+cooldownBars = input.int(12, "Cooldown Bars", minval=1, maxval=100)
+minRR = input.float(1.2, "Minimum RR", minval=0.5, maxval=5.0, step=0.1)
+slBufferTicks = input.int(10, "SL Buffer Ticks", minval=0, maxval=1000)
+showLiquidity = input.bool(true, "Show Liquidity")
+showSignals = input.bool(true, "Show Signals")
+showManagement = input.bool(true, "Show TP/SL/EXIT")
+
+htfEma50 = request.security(syminfo.tickerid, htfTimeframe, ta.ema(close, emaFastLength), barmerge.gaps_off, barmerge.lookahead_off)
+htfEma200 = request.security(syminfo.tickerid, htfTimeframe, ta.ema(close, emaSlowLength), barmerge.gaps_off, barmerge.lookahead_off)
+
+htfLongTrend = htfEma50 > htfEma200
+htfShortTrend = htfEma50 < htfEma200
+longTrendOk = not requireHTFTrend or htfLongTrend
+shortTrendOk = not requireHTFTrend or htfShortTrend
+
+pivotHigh = ta.pivothigh(high, swingLength, swingLength)
+pivotLow = ta.pivotlow(low, swingLength, swingLength)
+pivotBar = bar_index - swingLength
+zoneBuffer = math.max(close * (equalTolerancePercent / 100.0), syminfo.mintick)
+slBuffer = slBufferTicks * syminfo.mintick
+
+var float lastSwingHigh = na
+var float lastSwingLow = na
+var float buySideLiquidity = na
+var float sellSideLiquidity = na
+var float equalHighLiquidity = na
+var float equalLowLiquidity = na
+var float lastInternalSwingHigh = na
+var float lastInternalSwingLow = na
+
+var box buySideBox = na
+var box sellSideBox = na
+var box equalHighBox = na
+var box equalLowBox = na
+var box pullbackBox = na
+
+drawZone(box oldBox, int leftBar, float topPrice, float bottomPrice, color borderColor, color fillColor) =>
+    if not na(oldBox)
+        box.delete(oldBox)
+    box.new(left=leftBar, top=topPrice, right=bar_index, bottom=bottomPrice, border_color=borderColor, bgcolor=fillColor, extend=extend.right)
+
+if not na(pivotHigh)
+    isEqualHigh = not na(lastSwingHigh) and math.abs(pivotHigh - lastSwingHigh) <= zoneBuffer
+    if isEqualHigh
+        equalHighLiquidity := math.max(pivotHigh, lastSwingHigh)
+        if showLiquidity
+            equalHighBox := drawZone(equalHighBox, pivotBar, equalHighLiquidity + zoneBuffer, equalHighLiquidity - zoneBuffer, color.new(color.red, 0), color.new(color.red, 86))
+            label.new(pivotBar, equalHighLiquidity, "Buy Side Liquidity", style=label.style_label_down, color=color.new(color.red, 0), textcolor=color.white, size=size.tiny)
+
+    lastSwingHigh := pivotHigh
+    lastInternalSwingHigh := pivotHigh
+    buySideLiquidity := na(equalHighLiquidity) ? pivotHigh : math.max(pivotHigh, equalHighLiquidity)
+    if showLiquidity
+        buySideBox := drawZone(buySideBox, pivotBar, pivotHigh + zoneBuffer, pivotHigh - zoneBuffer, color.new(color.red, 35), color.new(color.red, 92))
+
+if not na(pivotLow)
+    isEqualLow = not na(lastSwingLow) and math.abs(pivotLow - lastSwingLow) <= zoneBuffer
+    if isEqualLow
+        equalLowLiquidity := math.min(pivotLow, lastSwingLow)
+        if showLiquidity
+            equalLowBox := drawZone(equalLowBox, pivotBar, equalLowLiquidity + zoneBuffer, equalLowLiquidity - zoneBuffer, color.new(color.green, 0), color.new(color.green, 86))
+            label.new(pivotBar, equalLowLiquidity, "Sell Side Liquidity", style=label.style_label_up, color=color.new(color.green, 0), textcolor=color.white, size=size.tiny)
+
+    lastSwingLow := pivotLow
+    lastInternalSwingLow := pivotLow
+    sellSideLiquidity := na(equalLowLiquidity) ? pivotLow : math.min(pivotLow, equalLowLiquidity)
+    if showLiquidity
+        sellSideBox := drawZone(sellSideBox, pivotBar, pivotLow + zoneBuffer, pivotLow - zoneBuffer, color.new(color.green, 35), color.new(color.green, 92))
+
+plot(htfEma50, "HTF EMA 50", color=color.new(color.teal, 0), linewidth=1)
+plot(htfEma200, "HTF EMA 200", color=color.new(color.orange, 0), linewidth=1)
+plot(showLiquidity ? buySideLiquidity : na, "Buy Side Liquidity", color=color.new(color.red, 0), linewidth=2, style=plot.style_linebr)
+plot(showLiquidity ? sellSideLiquidity : na, "Sell Side Liquidity", color=color.new(color.green, 0), linewidth=2, style=plot.style_linebr)
+plot(showLiquidity ? lastInternalSwingHigh : na, "Internal Swing High", color=color.new(color.red, 70), linewidth=1, style=plot.style_circles)
+plot(showLiquidity ? lastInternalSwingLow : na, "Internal Swing Low", color=color.new(color.green, 70), linewidth=1, style=plot.style_circles)
+
+var int setupSide = 0
+var int setupStage = 0
+var int setupStartBar = na
+var int mssBar = na
+var float setupSweepExtreme = na
+var float setupBreakLevel = na
+var float setupOppositeLiquidity = na
+var float setupMssExtreme = na
+var float pullbackZoneTop = na
+var float pullbackZoneBottom = na
+var float pullbackLow = na
+var float pullbackHigh = na
+
+var string activeSide = ""
+var float activeEntry = na
+var float activeSL = na
+var float activeTP1 = na
+var float activeTP2 = na
+var float activeRR = na
+var bool activeTP1Done = false
+var int lastCloseBar = na
+var string lastClosedSide = ""
+
+isActiveLong = activeSide == "LONG"
+isActiveShort = activeSide == "SHORT"
+isFlat = activeSide == ""
+cooldownReady = na(lastCloseBar) or bar_index - lastCloseBar > cooldownBars
+setupLongAlert = false
+setupShortAlert = false
+sweepLongAlert = false
+sweepShortAlert = false
+
+rawSweepLong = low < sellSideLiquidity and close > sellSideLiquidity
+rawSweepShort = high > buySideLiquidity and close < buySideLiquidity
+
+if rawSweepLong
+    label.new(bar_index, low, "RAW SWEEP LONG", style=label.style_label_up, color=color.new(color.lime, 0), textcolor=color.black, size=size.tiny)
+
+if rawSweepShort
+    label.new(bar_index, high, "RAW SWEEP SHORT", style=label.style_label_down, color=color.new(color.fuchsia, 0), textcolor=color.white, size=size.tiny)
+
+longSweepRaw = barstate.isconfirmed and setupStage == 0 and isFlat and cooldownReady and not na(sellSideLiquidity) and not na(lastInternalSwingHigh) and not na(buySideLiquidity) and low < sellSideLiquidity and close > sellSideLiquidity
+shortSweepRaw = barstate.isconfirmed and setupStage == 0 and isFlat and cooldownReady and not na(buySideLiquidity) and not na(lastInternalSwingLow) and not na(sellSideLiquidity) and high > buySideLiquidity and close < buySideLiquidity
+longHTFBlocked = longSweepRaw and requireHTFTrend and not htfLongTrend
+shortHTFBlocked = shortSweepRaw and requireHTFTrend and not htfShortTrend
+longSweep = longSweepRaw and longTrendOk
+shortSweep = shortSweepRaw and shortTrendOk
+
+if showSignals and longHTFBlocked
+    label.new(bar_index, low, "BLOCKED HTF", style=label.style_label_up, color=color.new(color.orange, 0), textcolor=color.black, size=size.tiny)
+
+if showSignals and shortHTFBlocked
+    label.new(bar_index, high, "BLOCKED HTF", style=label.style_label_down, color=color.new(color.orange, 0), textcolor=color.black, size=size.tiny)
+
+if longSweep
+    setupSide := 1
+    setupStage := requireMSS ? 1 : requirePullback ? 2 : 3
+    setupStartBar := bar_index
+    mssBar := requireMSS ? na : bar_index
+    setupSweepExtreme := low
+    setupBreakLevel := lastInternalSwingHigh
+    setupOppositeLiquidity := buySideLiquidity
+    setupMssExtreme := requireMSS ? na : high
+    pullbackLow := na
+    pullbackHigh := na
+    impulseMid = setupSweepExtreme + (high - setupSweepExtreme) * 0.5
+    pullbackZoneTop := requireMSS ? na : math.max(impulseMid, close)
+    pullbackZoneBottom := requireMSS ? na : math.min(impulseMid, close)
+    if not na(pullbackBox)
+        box.delete(pullbackBox)
+    if not requireMSS and requirePullback
+        pullbackBox := drawZone(pullbackBox, bar_index, pullbackZoneTop, pullbackZoneBottom, color.new(color.blue, 0), color.new(color.blue, 86))
+    if showSignals
+        label.new(bar_index, low, "SWEEP LONG", style=label.style_label_up, color=color.new(color.green, 0), textcolor=color.white, size=size.small)
+    label.new(bar_index, low, "SWEEP DETECTED", style=label.style_label_up, color=color.new(color.lime, 0), textcolor=color.black, size=size.normal)
+    sweepLongAlert := true
+
+if shortSweep
+    setupSide := -1
+    setupStage := requireMSS ? 1 : requirePullback ? 2 : 3
+    setupStartBar := bar_index
+    mssBar := requireMSS ? na : bar_index
+    setupSweepExtreme := high
+    setupBreakLevel := lastInternalSwingLow
+    setupOppositeLiquidity := sellSideLiquidity
+    setupMssExtreme := requireMSS ? na : low
+    pullbackLow := na
+    pullbackHigh := na
+    impulseMid = setupSweepExtreme - (setupSweepExtreme - low) * 0.5
+    pullbackZoneTop := requireMSS ? na : math.max(impulseMid, close)
+    pullbackZoneBottom := requireMSS ? na : math.min(impulseMid, close)
+    if not na(pullbackBox)
+        box.delete(pullbackBox)
+    if not requireMSS and requirePullback
+        pullbackBox := drawZone(pullbackBox, bar_index, pullbackZoneTop, pullbackZoneBottom, color.new(color.blue, 0), color.new(color.blue, 86))
+    if showSignals
+        label.new(bar_index, high, "SWEEP SHORT", style=label.style_label_down, color=color.new(color.red, 0), textcolor=color.white, size=size.small)
+    label.new(bar_index, high, "SWEEP DETECTED", style=label.style_label_down, color=color.new(color.lime, 0), textcolor=color.black, size=size.normal)
+    sweepShortAlert := true
+
+setupExpired = setupStage > 0 and not na(setupStartBar) and bar_index - setupStartBar > setupExpiryBars
+if setupExpired
+    setupSide := 0
+    setupStage := 0
+    setupStartBar := na
+    mssBar := na
+    pullbackLow := na
+    pullbackHigh := na
+    if not na(pullbackBox)
+        box.delete(pullbackBox)
+
+mssTimedOut = setupStage == 1 and not na(setupStartBar) and bar_index - setupStartBar > mssTimeoutBars
+if mssTimedOut
+    if showSignals
+        label.new(bar_index, close, "MSS TIMEOUT", style=label.style_label_left, color=color.new(color.gray, 0), textcolor=color.white, size=size.tiny)
+    setupSide := 0
+    setupStage := 0
+    setupStartBar := na
+    mssBar := na
+    setupSweepExtreme := na
+    setupBreakLevel := na
+    setupOppositeLiquidity := na
+    setupMssExtreme := na
+    pullbackZoneTop := na
+    pullbackZoneBottom := na
+    pullbackLow := na
+    pullbackHigh := na
+    if not na(pullbackBox)
+        box.delete(pullbackBox)
+
+longMSS = requireMSS and barstate.isconfirmed and setupSide == 1 and setupStage == 1 and not na(setupBreakLevel) and close > setupBreakLevel
+shortMSS = requireMSS and barstate.isconfirmed and setupSide == -1 and setupStage == 1 and not na(setupBreakLevel) and close < setupBreakLevel
+
+if longMSS
+    setupStage := requirePullback ? 2 : 3
+    mssBar := bar_index
+    setupMssExtreme := high
+    impulseMid = setupSweepExtreme + (setupMssExtreme - setupSweepExtreme) * 0.5
+    pullbackZoneTop := math.max(impulseMid, setupBreakLevel)
+    pullbackZoneBottom := math.min(impulseMid, setupBreakLevel)
+    setupLongAlert := true
+    if showSignals
+        label.new(bar_index, high, "MSS LONG", style=label.style_label_down, color=color.new(color.teal, 0), textcolor=color.white, size=size.small)
+    label.new(bar_index, high, "MSS DETECTED", style=label.style_label_down, color=color.new(color.aqua, 0), textcolor=color.black, size=size.normal)
+    if requirePullback
+        pullbackBox := drawZone(pullbackBox, bar_index, pullbackZoneTop, pullbackZoneBottom, color.new(color.blue, 0), color.new(color.blue, 86))
+
+if shortMSS
+    setupStage := requirePullback ? 2 : 3
+    mssBar := bar_index
+    setupMssExtreme := low
+    impulseMid = setupSweepExtreme - (setupSweepExtreme - setupMssExtreme) * 0.5
+    pullbackZoneTop := math.max(impulseMid, setupBreakLevel)
+    pullbackZoneBottom := math.min(impulseMid, setupBreakLevel)
+    setupShortAlert := true
+    if showSignals
+        label.new(bar_index, low, "MSS SHORT", style=label.style_label_up, color=color.new(color.purple, 0), textcolor=color.white, size=size.small)
+    label.new(bar_index, low, "MSS DETECTED", style=label.style_label_up, color=color.new(color.aqua, 0), textcolor=color.black, size=size.normal)
+    if requirePullback
+        pullbackBox := drawZone(pullbackBox, bar_index, pullbackZoneTop, pullbackZoneBottom, color.new(color.blue, 0), color.new(color.blue, 86))
+
+pullbackBarOk = allowMssCandlePullback ? bar_index >= mssBar : bar_index > mssBar
+pullbackTolerance = math.max(slBuffer, syminfo.mintick)
+
+longImpulseRange = setupMssExtreme - setupSweepExtreme
+longFib382Level = setupMssExtreme - longImpulseRange * 0.382
+longShallowLevel = setupMssExtreme - longImpulseRange * shallowPullbackPercent
+longStrictPullback = requirePullback and barstate.isconfirmed and setupSide == 1 and setupStage == 2 and pullbackBarOk and low <= pullbackZoneTop and high >= pullbackZoneBottom
+longFibPullback = requirePullback and barstate.isconfirmed and setupSide == 1 and setupStage == 2 and pullbackBarOk and low <= longFib382Level + pullbackTolerance and high >= longFib382Level - pullbackTolerance
+longRetestPullback = requirePullback and barstate.isconfirmed and setupSide == 1 and setupStage == 2 and pullbackBarOk and low <= setupBreakLevel + pullbackTolerance and high >= setupBreakLevel - pullbackTolerance
+longShallowPullback = requirePullback and barstate.isconfirmed and setupSide == 1 and setupStage == 2 and pullbackBarOk and low <= longShallowLevel + pullbackTolerance and high >= longShallowLevel - pullbackTolerance
+
+shortImpulseRange = setupSweepExtreme - setupMssExtreme
+shortFib382Level = setupMssExtreme + shortImpulseRange * 0.382
+shortShallowLevel = setupMssExtreme + shortImpulseRange * shallowPullbackPercent
+shortStrictPullback = requirePullback and barstate.isconfirmed and setupSide == -1 and setupStage == 2 and pullbackBarOk and high >= pullbackZoneBottom and low <= pullbackZoneTop
+shortFibPullback = requirePullback and barstate.isconfirmed and setupSide == -1 and setupStage == 2 and pullbackBarOk and high >= shortFib382Level - pullbackTolerance and low <= shortFib382Level + pullbackTolerance
+shortRetestPullback = requirePullback and barstate.isconfirmed and setupSide == -1 and setupStage == 2 and pullbackBarOk and high >= setupBreakLevel - pullbackTolerance and low <= setupBreakLevel + pullbackTolerance
+shortShallowPullback = requirePullback and barstate.isconfirmed and setupSide == -1 and setupStage == 2 and pullbackBarOk and high >= shortShallowLevel - pullbackTolerance and low <= shortShallowLevel + pullbackTolerance
+
+longPullback = pullbackMode == "Strict" ? longStrictPullback : pullbackMode == "Flexible" ? (longStrictPullback or longFibPullback or longRetestPullback) : longShallowPullback
+shortPullback = pullbackMode == "Strict" ? shortStrictPullback : pullbackMode == "Flexible" ? (shortStrictPullback or shortFibPullback or shortRetestPullback) : shortShallowPullback
+
+if longPullback
+    setupStage := 3
+    pullbackLow := low
+    if pullbackMode == "Strict"
+        label.new(bar_index, low, "PULLBACK STRICT", style=label.style_label_up, color=color.new(color.blue, 0), textcolor=color.white, size=size.small)
+    else if pullbackMode == "Flexible"
+        label.new(bar_index, low, "PULLBACK FLEX", style=label.style_label_up, color=color.new(color.teal, 0), textcolor=color.white, size=size.small)
+    else
+        label.new(bar_index, low, "PULLBACK SHALLOW", style=label.style_label_up, color=color.new(color.purple, 0), textcolor=color.white, size=size.small)
+    if showSignals
+        label.new(bar_index, low, "PULLBACK LONG", style=label.style_label_up, color=color.new(color.blue, 0), textcolor=color.white, size=size.tiny)
+    label.new(bar_index, low, "PULLBACK DETECTED", style=label.style_label_up, color=color.new(color.blue, 0), textcolor=color.white, size=size.normal)
+
+if shortPullback
+    setupStage := 3
+    pullbackHigh := high
+    if pullbackMode == "Strict"
+        label.new(bar_index, high, "PULLBACK STRICT", style=label.style_label_down, color=color.new(color.blue, 0), textcolor=color.white, size=size.small)
+    else if pullbackMode == "Flexible"
+        label.new(bar_index, high, "PULLBACK FLEX", style=label.style_label_down, color=color.new(color.teal, 0), textcolor=color.white, size=size.small)
+    else
+        label.new(bar_index, high, "PULLBACK SHALLOW", style=label.style_label_down, color=color.new(color.purple, 0), textcolor=color.white, size=size.small)
+    if showSignals
+        label.new(bar_index, high, "PULLBACK SHORT", style=label.style_label_down, color=color.new(color.blue, 0), textcolor=color.white, size=size.tiny)
+    label.new(bar_index, high, "PULLBACK DETECTED", style=label.style_label_down, color=color.new(color.blue, 0), textcolor=color.white, size=size.normal)
+
+candidateLongEntry = close
+candidateLongSweepSL = setupSweepExtreme - slBuffer
+candidateLongPullbackSL = not na(pullbackLow) ? pullbackLow - slBuffer : candidateLongSweepSL
+candidateLongSL = slMode == "Pullback" ? candidateLongPullbackSL : candidateLongSweepSL
+candidateLongTP2 = setupOppositeLiquidity
+candidateLongTP1 = setupBreakLevel > candidateLongEntry and setupBreakLevel < candidateLongTP2 ? setupBreakLevel : candidateLongEntry + (candidateLongTP2 - candidateLongEntry) * 0.5
+candidateLongRisk = math.max(candidateLongEntry - candidateLongSL, syminfo.mintick)
+candidateLongReward = candidateLongTP2 - candidateLongEntry
+candidateLongRR = candidateLongReward / candidateLongRisk
+
+candidateShortEntry = close
+candidateShortSweepSL = setupSweepExtreme + slBuffer
+candidateShortPullbackSL = not na(pullbackHigh) ? pullbackHigh + slBuffer : candidateShortSweepSL
+candidateShortSL = slMode == "Pullback" ? candidateShortPullbackSL : candidateShortSweepSL
+candidateShortTP2 = setupOppositeLiquidity
+candidateShortTP1 = setupBreakLevel < candidateShortEntry and setupBreakLevel > candidateShortTP2 ? setupBreakLevel : candidateShortEntry - (candidateShortEntry - candidateShortTP2) * 0.5
+candidateShortRisk = math.max(candidateShortSL - candidateShortEntry, syminfo.mintick)
+candidateShortReward = candidateShortEntry - candidateShortTP2
+candidateShortRR = candidateShortReward / candidateShortRisk
+
+longConfirmation = barstate.isconfirmed and setupSide == 1 and setupStage == 3 and longTrendOk and close > pullbackZoneBottom
+shortConfirmation = barstate.isconfirmed and setupSide == -1 and setupStage == 3 and shortTrendOk and close < pullbackZoneTop
+
+longSignal = longConfirmation and candidateLongReward > 0 and candidateLongRR >= minRR
+shortSignal = shortConfirmation and candidateShortReward > 0 and candidateShortRR >= minRR
+longRRBlocked = longConfirmation and not longSignal
+shortRRBlocked = shortConfirmation and not shortSignal
+
+if showSignals and longRRBlocked
+    longRRText = candidateLongReward <= 0 ? "BLOCKED RR\nReward <= 0" : "BLOCKED RR\nSL Mode: " + slMode + "\nRR: " + str.tostring(candidateLongRR) + "\nEntry: " + str.tostring(candidateLongEntry, format.mintick) + "\nSL: " + str.tostring(candidateLongSL, format.mintick) + "\nTP2: " + str.tostring(candidateLongTP2, format.mintick)
+    label.new(bar_index, low, longRRText, style=label.style_label_up, color=color.new(color.gray, 0), textcolor=color.white, size=size.tiny)
+
+if showSignals and shortRRBlocked
+    shortRRText = candidateShortReward <= 0 ? "BLOCKED RR\nReward <= 0" : "BLOCKED RR\nSL Mode: " + slMode + "\nRR: " + str.tostring(candidateShortRR) + "\nEntry: " + str.tostring(candidateShortEntry, format.mintick) + "\nSL: " + str.tostring(candidateShortSL, format.mintick) + "\nTP2: " + str.tostring(candidateShortTP2, format.mintick)
+    label.new(bar_index, high, shortRRText, style=label.style_label_down, color=color.new(color.gray, 0), textcolor=color.white, size=size.tiny)
+
+if longSignal
+    label.new(bar_index, low, "ENTRY READY", style=label.style_label_up, color=color.new(color.green, 0), textcolor=color.white, size=size.normal)
+
+if shortSignal
+    label.new(bar_index, high, "ENTRY READY", style=label.style_label_down, color=color.new(color.red, 0), textcolor=color.white, size=size.normal)
+
+plot(showSignals and setupSide == 1 and setupStage > 0 ? setupBreakLevel : na, "LONG MSS Break Level", color=color.new(color.teal, 20), linewidth=1, style=plot.style_linebr)
+plot(showSignals and setupSide == -1 and setupStage > 0 ? setupBreakLevel : na, "SHORT MSS Break Level", color=color.new(color.purple, 20), linewidth=1, style=plot.style_linebr)
+plot(showSignals and setupStage >= 2 ? pullbackZoneTop : na, "Pullback Zone Top", color=color.new(color.blue, 0), linewidth=1, style=plot.style_linebr)
+plot(showSignals and setupStage >= 2 ? pullbackZoneBottom : na, "Pullback Zone Bottom", color=color.new(color.blue, 0), linewidth=1, style=plot.style_linebr)
+
+plotshape(showSignals and longSignal, title="ENTRY LONG", style=shape.labelup, text="ENTRY LONG", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.small)
+plotshape(showSignals and shortSignal, title="ENTRY SHORT", style=shape.labeldown, text="ENTRY SHORT", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.small)
+
+longTP1Hit = barstate.isconfirmed and isActiveLong and not activeTP1Done and high >= activeTP1
+shortTP1Hit = barstate.isconfirmed and isActiveShort and not activeTP1Done and low <= activeTP1
+longTP2Hit = barstate.isconfirmed and isActiveLong and high >= activeTP2
+shortTP2Hit = barstate.isconfirmed and isActiveShort and low <= activeTP2
+longSLHit = barstate.isconfirmed and isActiveLong and low <= activeSL
+shortSLHit = barstate.isconfirmed and isActiveShort and high >= activeSL
+exitLong = barstate.isconfirmed and isActiveLong and not longSLHit and not longTP2Hit and not na(lastInternalSwingLow) and close < lastInternalSwingLow
+exitShort = barstate.isconfirmed and isActiveShort and not shortSLHit and not shortTP2Hit and not na(lastInternalSwingHigh) and close > lastInternalSwingHigh
+
+plot(showManagement and activeSide != "" ? activeSL : na, "SL", color=color.new(color.red, 0), linewidth=2, style=plot.style_linebr)
+plot(showManagement and activeSide != "" ? activeTP1 : na, "TP1", color=color.new(color.green, 20), linewidth=1, style=plot.style_linebr)
+plot(showManagement and activeSide != "" ? activeTP2 : na, "TP2", color=color.new(color.green, 0), linewidth=2, style=plot.style_linebr)
+plotshape(showManagement and longTP1Hit, title="LONG TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showManagement and shortTP1Hit, title="SHORT TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showManagement and longTP2Hit, title="LONG TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showManagement and shortTP2Hit, title="SHORT TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showManagement and longSLHit, title="LONG SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showManagement and shortSLHit, title="SHORT SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showManagement and exitLong, title="EXIT LONG", style=shape.labeldown, text="EXIT", color=color.new(color.yellow, 0), textcolor=color.black, location=location.abovebar, size=size.tiny)
+plotshape(showManagement and exitShort, title="EXIT SHORT", style=shape.labelup, text="EXIT", color=color.new(color.yellow, 0), textcolor=color.black, location=location.belowbar, size=size.tiny)
+
+buildPayload(signalType, side, entry, sl, tp1, tp2, exitPrice, rr, reason) =>
+    "{\"secret\":\"" + secret + "\",\"symbol\":\"" + syminfo.ticker + "\",\"timeframe\":\"" + timeframe.period + "\",\"type\":\"" + signalType + "\",\"side\":\"" + side + "\",\"entry\":\"" + str.tostring(entry, format.mintick) + "\",\"sl\":\"" + str.tostring(sl, format.mintick) + "\",\"tp1\":\"" + str.tostring(tp1, format.mintick) + "\",\"tp2\":\"" + str.tostring(tp2, format.mintick) + "\",\"exit\":\"" + str.tostring(exitPrice, format.mintick) + "\",\"rr\":\"" + str.tostring(rr) + "\",\"reason\":\"" + reason + "\"}"
+
+if sendSweepAlerts and sweepLongAlert
+    alert(buildPayload("SWEEP_LONG", "LONG", close, setupSweepExtreme - slBuffer, setupBreakLevel, setupOppositeLiquidity, close, 0.0, "BTC Chento V2 LONG sweep: sell-side liquidity swept and reclaimed. Waiting for MSS if required."), alert.freq_once_per_bar_close)
+
+if sendSweepAlerts and sweepShortAlert
+    alert(buildPayload("SWEEP_SHORT", "SHORT", close, setupSweepExtreme + slBuffer, setupBreakLevel, setupOppositeLiquidity, close, 0.0, "BTC Chento V2 SHORT sweep: buy-side liquidity swept and reclaimed. Waiting for MSS if required."), alert.freq_once_per_bar_close)
+
+if sendSetupAlerts and setupLongAlert
+    alert(buildPayload("SETUP_LONG", "LONG", candidateLongEntry, candidateLongSL, candidateLongTP1, candidateLongTP2, candidateLongEntry, candidateLongRR, "BTC Chento V2 LONG setup: sell-side liquidity sweep and MSS confirmed. Waiting for pullback if required."), alert.freq_once_per_bar_close)
+
+if sendSetupAlerts and setupShortAlert
+    alert(buildPayload("SETUP_SHORT", "SHORT", candidateShortEntry, candidateShortSL, candidateShortTP1, candidateShortTP2, candidateShortEntry, candidateShortRR, "BTC Chento V2 SHORT setup: buy-side liquidity sweep and MSS confirmed. Waiting for pullback if required."), alert.freq_once_per_bar_close)
+
+if longSignal
+    activeSide := "LONG"
+    activeEntry := candidateLongEntry
+    activeSL := candidateLongSL
+    activeTP1 := candidateLongTP1
+    activeTP2 := candidateLongTP2
+    activeRR := candidateLongRR
+    activeTP1Done := false
+    setupSide := 0
+    setupStage := 0
+    alert(buildPayload("ENTRY_LONG", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeEntry, activeRR, "BTC Chento V2 LONG: sell-side liquidity sweep, reclaim, MSS, mandatory pullback, bullish confirmation, and RR filter passed."), alert.freq_once_per_bar_close)
+
+if shortSignal
+    activeSide := "SHORT"
+    activeEntry := candidateShortEntry
+    activeSL := candidateShortSL
+    activeTP1 := candidateShortTP1
+    activeTP2 := candidateShortTP2
+    activeRR := candidateShortRR
+    activeTP1Done := false
+    setupSide := 0
+    setupStage := 0
+    alert(buildPayload("ENTRY_SHORT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeEntry, activeRR, "BTC Chento V2 SHORT: buy-side liquidity sweep, reclaim, MSS, mandatory pullback, bearish confirmation, and RR filter passed."), alert.freq_once_per_bar_close)
+
+if longTP1Hit
+    activeTP1Done := true
+    alert(buildPayload("TP1_HIT", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeTP1, activeRR, "LONG TP1 touched at internal liquidity."), alert.freq_once_per_bar_close)
+else if shortTP1Hit
+    activeTP1Done := true
+    alert(buildPayload("TP1_HIT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeTP1, activeRR, "SHORT TP1 touched at internal liquidity."), alert.freq_once_per_bar_close)
+
+if longSLHit
+    alert(buildPayload("SL_HIT", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeSL, activeRR, "LONG stop loss touched behind the sweep."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "LONG"
+else if shortSLHit
+    alert(buildPayload("SL_HIT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeSL, activeRR, "SHORT stop loss touched behind the sweep."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "SHORT"
+else if longTP2Hit
+    alert(buildPayload("TP2_HIT", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeTP2, activeRR, "LONG TP2 touched at opposite buy-side liquidity."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "LONG"
+else if shortTP2Hit
+    alert(buildPayload("TP2_HIT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeTP2, activeRR, "SHORT TP2 touched at opposite sell-side liquidity."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "SHORT"
+else if exitLong
+    alert(buildPayload("EXIT_LONG", "LONG", activeEntry, activeSL, activeTP1, activeTP2, close, activeRR, "Suggested LONG exit: price closed below the latest internal swing low."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "LONG"
+else if exitShort
+    alert(buildPayload("EXIT_SHORT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, close, activeRR, "Suggested SHORT exit: price closed above the latest internal swing high."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "SHORT"

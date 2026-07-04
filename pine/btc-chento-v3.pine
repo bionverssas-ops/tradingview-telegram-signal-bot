@@ -1,0 +1,233 @@
+//@version=5
+indicator("BTC Chento V3 Sweep Confirmation", overlay=true, max_labels_count=500, max_lines_count=100)
+
+// BTCUSDT 15m sweep-confirmation model.
+// Flow: recent swing sweep -> confirmation candle -> fixed 1R/2R management -> alert().
+
+secret = input.string("ProfitScanSecret2026", "Webhook Secret")
+useHTFTrendFilter = input.bool(false, "Use 1H Trend Filter")
+useATRFilter = input.bool(true, "Use ATR Filter")
+showDebug = input.bool(true, "Show Debug")
+htfTimeframe = input.timeframe("60", "HTF Confirmation")
+emaFastLength = input.int(50, "HTF EMA 50", minval=1, maxval=500)
+emaSlowLength = input.int(200, "HTF EMA 200", minval=1, maxval=500)
+swingLength = input.int(4, "Swing Length", minval=2, maxval=20)
+setupExpiryBars = input.int(8, "Setup Expiry Bars", minval=2, maxval=50)
+cooldownBars = input.int(12, "Cooldown Bars", minval=1, maxval=100)
+atrLength = input.int(14, "ATR Length", minval=1, maxval=100)
+minATRPercent = input.float(0.25, "Minimum ATR %", minval=0.01, maxval=5.0, step=0.01)
+minRR = input.float(1.5, "Minimum RR", minval=0.5, maxval=5.0, step=0.1)
+slBufferTicks = input.int(10, "SL Buffer Ticks", minval=0, maxval=1000)
+showSignals = input.bool(true, "Show Signals")
+showManagement = input.bool(true, "Show TP/SL/EXIT")
+
+isBtcSymbol = str.contains(syminfo.ticker, "BTCUSDT")
+is15m = timeframe.isminutes and timeframe.multiplier == 15
+isAllowedMarket = isBtcSymbol and is15m
+
+htfEma50 = request.security(syminfo.tickerid, htfTimeframe, ta.ema(close, emaFastLength), barmerge.gaps_off, barmerge.lookahead_off)
+htfEma200 = request.security(syminfo.tickerid, htfTimeframe, ta.ema(close, emaSlowLength), barmerge.gaps_off, barmerge.lookahead_off)
+htfLongTrend = htfEma50 > htfEma200
+htfShortTrend = htfEma50 < htfEma200
+longTrendOk = not useHTFTrendFilter or htfLongTrend
+shortTrendOk = not useHTFTrendFilter or htfShortTrend
+
+atrPercent = ta.atr(atrLength) / close * 100.0
+atrOk = not useATRFilter or atrPercent >= minATRPercent
+slBuffer = slBufferTicks * syminfo.mintick
+
+pivotHigh = ta.pivothigh(high, swingLength, swingLength)
+pivotLow = ta.pivotlow(low, swingLength, swingLength)
+pivotBar = bar_index - swingLength
+
+var float lastSwingHigh = na
+var float lastSwingLow = na
+
+if not na(pivotHigh)
+    lastSwingHigh := pivotHigh
+    if showSignals
+        label.new(pivotBar, pivotHigh, "Swing High", style=label.style_label_down, color=color.new(color.red, 70), textcolor=color.white, size=size.tiny)
+
+if not na(pivotLow)
+    lastSwingLow := pivotLow
+    if showSignals
+        label.new(pivotBar, pivotLow, "Swing Low", style=label.style_label_up, color=color.new(color.green, 70), textcolor=color.white, size=size.tiny)
+
+plot(showSignals ? lastSwingHigh : na, "Recent Swing High", color=color.new(color.red, 30), linewidth=1, style=plot.style_linebr)
+plot(showSignals ? lastSwingLow : na, "Recent Swing Low", color=color.new(color.green, 30), linewidth=1, style=plot.style_linebr)
+plot(htfEma50, "HTF EMA 50", color=color.new(color.teal, 0), linewidth=1)
+plot(htfEma200, "HTF EMA 200", color=color.new(color.orange, 0), linewidth=1)
+
+var int setupSide = 0
+var int setupStartBar = na
+var float setupSweepExtreme = na
+var float setupSweepLevel = na
+
+var string activeSide = ""
+var float activeEntry = na
+var float activeSL = na
+var float activeTP1 = na
+var float activeTP2 = na
+var float activeRR = na
+var bool activeTP1Done = false
+var int lastCloseBar = na
+var string lastClosedSide = ""
+
+isActiveLong = activeSide == "LONG"
+isActiveShort = activeSide == "SHORT"
+isFlat = activeSide == ""
+cooldownReady = na(lastCloseBar) or bar_index - lastCloseBar > cooldownBars
+
+blockedATR = barstate.isconfirmed and isAllowedMarket and isFlat and not atrOk
+blockedCooldown = barstate.isconfirmed and isAllowedMarket and isFlat and not cooldownReady
+
+if showDebug and blockedATR
+    label.new(bar_index, close, "BLOCKED ATR", style=label.style_label_left, color=color.new(color.gray, 0), textcolor=color.white, size=size.tiny)
+
+if showDebug and blockedCooldown
+    label.new(bar_index, close, "COOLDOWN", style=label.style_label_left, color=color.new(color.yellow, 0), textcolor=color.black, size=size.tiny)
+
+longSweep = barstate.isconfirmed and isAllowedMarket and isFlat and cooldownReady and atrOk and longTrendOk and setupSide == 0 and not na(lastSwingLow) and low < lastSwingLow and close > lastSwingLow
+shortSweep = barstate.isconfirmed and isAllowedMarket and isFlat and cooldownReady and atrOk and shortTrendOk and setupSide == 0 and not na(lastSwingHigh) and high > lastSwingHigh and close < lastSwingHigh
+
+if longSweep
+    setupSide := 1
+    setupStartBar := bar_index
+    setupSweepExtreme := low
+    setupSweepLevel := lastSwingLow
+    if showSignals
+        label.new(bar_index, low, "SWEEP LONG", style=label.style_label_up, color=color.new(color.green, 0), textcolor=color.white, size=size.small)
+
+if shortSweep
+    setupSide := -1
+    setupStartBar := bar_index
+    setupSweepExtreme := high
+    setupSweepLevel := lastSwingHigh
+    if showSignals
+        label.new(bar_index, high, "SWEEP SHORT", style=label.style_label_down, color=color.new(color.red, 0), textcolor=color.white, size=size.small)
+
+setupExpired = setupSide != 0 and not na(setupStartBar) and bar_index - setupStartBar > setupExpiryBars
+if setupExpired
+    setupSide := 0
+    setupStartBar := na
+    setupSweepExtreme := na
+    setupSweepLevel := na
+
+longConfirmation = barstate.isconfirmed and isAllowedMarket and isFlat and setupSide == 1 and bar_index > setupStartBar and atrOk and longTrendOk and close > open and close > high[1]
+shortConfirmation = barstate.isconfirmed and isAllowedMarket and isFlat and setupSide == -1 and bar_index > setupStartBar and atrOk and shortTrendOk and close < open and close < low[1]
+
+candidateLongEntry = close
+candidateLongSL = setupSweepExtreme - slBuffer
+candidateLongRisk = math.max(candidateLongEntry - candidateLongSL, syminfo.mintick)
+candidateLongTP1 = candidateLongEntry + candidateLongRisk
+candidateLongTP2 = candidateLongEntry + candidateLongRisk * 2.0
+candidateLongRR = (candidateLongTP2 - candidateLongEntry) / candidateLongRisk
+
+candidateShortEntry = close
+candidateShortSL = setupSweepExtreme + slBuffer
+candidateShortRisk = math.max(candidateShortSL - candidateShortEntry, syminfo.mintick)
+candidateShortTP1 = candidateShortEntry - candidateShortRisk
+candidateShortTP2 = candidateShortEntry - candidateShortRisk * 2.0
+candidateShortRR = (candidateShortEntry - candidateShortTP2) / candidateShortRisk
+
+longSignal = longConfirmation and candidateLongRR >= minRR
+shortSignal = shortConfirmation and candidateShortRR >= minRR
+
+if showDebug and longConfirmation and not longSignal
+    label.new(bar_index, low, "BLOCKED RR", style=label.style_label_up, color=color.new(color.gray, 0), textcolor=color.white, size=size.tiny)
+
+if showDebug and shortConfirmation and not shortSignal
+    label.new(bar_index, high, "BLOCKED RR", style=label.style_label_down, color=color.new(color.gray, 0), textcolor=color.white, size=size.tiny)
+
+plotshape(showSignals and longSignal, title="ENTRY LONG", style=shape.labelup, text="ENTRY LONG", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.small)
+plotshape(showSignals and shortSignal, title="ENTRY SHORT", style=shape.labeldown, text="ENTRY SHORT", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.small)
+
+longTP1Hit = barstate.isconfirmed and isActiveLong and not activeTP1Done and high >= activeTP1
+shortTP1Hit = barstate.isconfirmed and isActiveShort and not activeTP1Done and low <= activeTP1
+longTP2Hit = barstate.isconfirmed and isActiveLong and high >= activeTP2
+shortTP2Hit = barstate.isconfirmed and isActiveShort and low <= activeTP2
+longSLHit = barstate.isconfirmed and isActiveLong and low <= activeSL
+shortSLHit = barstate.isconfirmed and isActiveShort and high >= activeSL
+exitLong = barstate.isconfirmed and isActiveLong and not longSLHit and not longTP2Hit and not na(lastSwingLow) and close < lastSwingLow
+exitShort = barstate.isconfirmed and isActiveShort and not shortSLHit and not shortTP2Hit and not na(lastSwingHigh) and close > lastSwingHigh
+
+plot(showManagement and activeSide != "" ? activeSL : na, "SL", color=color.new(color.red, 0), linewidth=2, style=plot.style_linebr)
+plot(showManagement and activeSide != "" ? activeTP1 : na, "TP1", color=color.new(color.green, 20), linewidth=1, style=plot.style_linebr)
+plot(showManagement and activeSide != "" ? activeTP2 : na, "TP2", color=color.new(color.green, 0), linewidth=2, style=plot.style_linebr)
+plotshape(showManagement and longTP1Hit, title="LONG TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showManagement and shortTP1Hit, title="SHORT TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showManagement and longTP2Hit, title="LONG TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showManagement and shortTP2Hit, title="SHORT TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showManagement and longSLHit, title="LONG SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showManagement and shortSLHit, title="SHORT SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showManagement and exitLong, title="EXIT LONG", style=shape.labeldown, text="EXIT", color=color.new(color.yellow, 0), textcolor=color.black, location=location.abovebar, size=size.tiny)
+plotshape(showManagement and exitShort, title="EXIT SHORT", style=shape.labelup, text="EXIT", color=color.new(color.yellow, 0), textcolor=color.black, location=location.belowbar, size=size.tiny)
+
+buildPayload(signalType, side, entry, sl, tp1, tp2, exitPrice, rr, reason) =>
+    "{\"secret\":\"" + secret + "\",\"symbol\":\"" + syminfo.ticker + "\",\"timeframe\":\"" + timeframe.period + "\",\"type\":\"" + signalType + "\",\"side\":\"" + side + "\",\"entry\":\"" + str.tostring(entry, format.mintick) + "\",\"sl\":\"" + str.tostring(sl, format.mintick) + "\",\"tp1\":\"" + str.tostring(tp1, format.mintick) + "\",\"tp2\":\"" + str.tostring(tp2, format.mintick) + "\",\"exit\":\"" + str.tostring(exitPrice, format.mintick) + "\",\"rr\":\"" + str.tostring(rr) + "\",\"reason\":\"" + reason + "\"}"
+
+if longSignal
+    activeSide := "LONG"
+    activeEntry := candidateLongEntry
+    activeSL := candidateLongSL
+    activeTP1 := candidateLongTP1
+    activeTP2 := candidateLongTP2
+    activeRR := candidateLongRR
+    activeTP1Done := false
+    setupSide := 0
+    setupStartBar := na
+    setupSweepExtreme := na
+    setupSweepLevel := na
+    alert(buildPayload("ENTRY_LONG", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeEntry, activeRR, "BTC Chento V3 LONG: recent swing low swept, reclaimed, bullish confirmation candle broke prior high, ATR/trend filters passed."), alert.freq_once_per_bar_close)
+
+if shortSignal
+    activeSide := "SHORT"
+    activeEntry := candidateShortEntry
+    activeSL := candidateShortSL
+    activeTP1 := candidateShortTP1
+    activeTP2 := candidateShortTP2
+    activeRR := candidateShortRR
+    activeTP1Done := false
+    setupSide := 0
+    setupStartBar := na
+    setupSweepExtreme := na
+    setupSweepLevel := na
+    alert(buildPayload("ENTRY_SHORT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeEntry, activeRR, "BTC Chento V3 SHORT: recent swing high swept, reclaimed, bearish confirmation candle broke prior low, ATR/trend filters passed."), alert.freq_once_per_bar_close)
+
+if longTP1Hit
+    activeTP1Done := true
+    alert(buildPayload("TP1_HIT", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeTP1, activeRR, "LONG TP1 touched at 1R."), alert.freq_once_per_bar_close)
+else if shortTP1Hit
+    activeTP1Done := true
+    alert(buildPayload("TP1_HIT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeTP1, activeRR, "SHORT TP1 touched at 1R."), alert.freq_once_per_bar_close)
+
+if longSLHit
+    alert(buildPayload("SL_HIT", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeSL, activeRR, "LONG stop loss touched below the sweep low."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "LONG"
+else if shortSLHit
+    alert(buildPayload("SL_HIT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeSL, activeRR, "SHORT stop loss touched above the sweep high."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "SHORT"
+else if longTP2Hit
+    alert(buildPayload("TP2_HIT", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeTP2, activeRR, "LONG TP2 touched at 2R."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "LONG"
+else if shortTP2Hit
+    alert(buildPayload("TP2_HIT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeTP2, activeRR, "SHORT TP2 touched at 2R."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "SHORT"
+else if exitLong
+    alert(buildPayload("EXIT_LONG", "LONG", activeEntry, activeSL, activeTP1, activeTP2, close, activeRR, "Suggested LONG exit: price closed below the latest swing low."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "LONG"
+else if exitShort
+    alert(buildPayload("EXIT_SHORT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, close, activeRR, "Suggested SHORT exit: price closed above the latest swing high."), alert.freq_once_per_bar_close)
+    activeSide := ""
+    lastCloseBar := bar_index
+    lastClosedSide := "SHORT"

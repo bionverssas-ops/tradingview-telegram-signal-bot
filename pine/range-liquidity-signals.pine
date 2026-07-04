@@ -1,95 +1,185 @@
 //@version=5
 indicator("Range Liquidity Signals", overlay=true, timeframe="", timeframe_gaps=true)
 
-// Recommended timeframe: 15m. Compatible with 5m, 15m, and 1h.
+// Price action / liquidity model:
+// 5m scalping, 15m recommended, 1h confirmation.
+// Flow: automatic range -> liquidity sweep -> reclaim -> internal structure break -> entry.
 
 secret = input.string("ProfitScanSecret2026", "Webhook Secret")
-rangeLength = input.int(80, "Range Length", minval=20)
-midBufferPercent = input.float(6.0, "Avoid Mid Range Buffer (%)", minval=1.0, maxval=25.0, step=0.5)
+minRangeBars = input.int(20, "Min Range Bars", minval=5, maxval=200)
+maxRangeBars = input.int(120, "Max Range Bars", minval=20, maxval=300)
+swingLength = input.int(3, "Swing Length", minval=2, maxval=20)
+midBufferPercent = input.float(8.0, "Mid Range Buffer (%)", minval=1.0, maxval=30.0, step=0.5)
+minRangePercent = input.float(0.25, "Minimum Range Size (%)", minval=0.05, maxval=10.0, step=0.05)
+setupExpiryBars = input.int(30, "Setup Expiry Bars", minval=5, maxval=120)
+requireStructureBreak = input.bool(false, "Require Structure Break")
+requireStrongCandle = input.bool(false, "Require Strong Candle")
+signalCooldownBars = input.int(5, "Signal Cooldown Bars", minval=1, maxval=50)
 showSignals = input.bool(true, "Show Signals")
 
-emaFast = ta.ema(close, 10)
-emaSlow = ta.ema(close, 55)
-rsi = ta.rsi(close, 14)
+safeMinBars = math.min(minRangeBars, maxRangeBars)
+safeMaxBars = math.max(minRangeBars, maxRangeBars)
 
-// Use the previous range so the current candle can sweep it.
-rangeHigh = ta.highest(high[1], rangeLength)
-rangeLow = ta.lowest(low[1], rangeLength)
+float selectedRangeHigh = na
+float selectedRangeLow = na
+int selectedRangeBars = na
+
+for bars = safeMinBars to safeMaxBars
+    candidateHigh = ta.highest(high[1], bars)
+    candidateLow = ta.lowest(low[1], bars)
+    candidateSizePercent = ((candidateHigh - candidateLow) / math.max(close, syminfo.mintick)) * 100.0
+
+    if na(selectedRangeHigh) and candidateSizePercent >= minRangePercent
+        selectedRangeHigh := candidateHigh
+        selectedRangeLow := candidateLow
+        selectedRangeBars := bars
+
+rangeHigh = selectedRangeHigh
+rangeLow = selectedRangeLow
 midRange = (rangeHigh + rangeLow) / 2.0
 rangeSize = math.max(rangeHigh - rangeLow, syminfo.mintick)
+rangeSizePercent = (rangeSize / math.max(close, syminfo.mintick)) * 100.0
+rangeValid = not na(rangeHigh) and not na(rangeLow) and rangeSizePercent >= minRangePercent
 midBuffer = rangeSize * (midBufferPercent / 100.0)
 
-isDiscount = close < midRange
-isPremium = close > midRange
-nearMid = math.abs(close - midRange) <= midBuffer
+nearMid = rangeValid and math.abs(close - midRange) <= midBuffer
+longEntryZone = rangeValid and close < midRange - midBuffer
+shortEntryZone = rangeValid and close > midRange + midBuffer
 
 body = math.abs(close - open)
 candleRange = math.max(high - low, syminfo.mintick)
-strongBody = body / candleRange >= 0.55
-strongBullish = close > open and strongBody and close > high - candleRange * 0.25
-strongBearish = close < open and strongBody and close < low + candleRange * 0.25
+strongBody = body / candleRange >= 0.5
+strongBullish = close > open and strongBody
+strongBearish = close < open and strongBody
 
-longSweep = low < rangeLow and close > rangeLow
-shortSweep = high > rangeHigh and close < rangeHigh
+pivotHigh = ta.pivothigh(high, swingLength, swingLength)
+pivotLow = ta.pivotlow(low, swingLength, swingLength)
 
-longMomentum = emaFast > emaSlow or ta.crossover(emaFast, emaSlow) or close > emaFast and close > open
-shortMomentum = emaFast < emaSlow or ta.crossunder(emaFast, emaSlow) or close < emaFast and close < open
+var float lastInternalSwingHigh = na
+var float lastInternalSwingLow = na
 
-longSignal = barstate.isconfirmed and longSweep and isDiscount and not nearMid and (rsi < 35 or strongBullish) and longMomentum
-shortSignal = barstate.isconfirmed and shortSweep and isPremium and not nearMid and (rsi > 65 or strongBearish) and shortMomentum
+if rangeValid and not na(pivotHigh) and pivotHigh > rangeLow and pivotHigh < rangeHigh
+    lastInternalSwingHigh := pivotHigh
+
+if rangeValid and not na(pivotLow) and pivotLow > rangeLow and pivotLow < rangeHigh
+    lastInternalSwingLow := pivotLow
+
+longSweep = barstate.isconfirmed and rangeValid and low < rangeLow and close > rangeLow
+shortSweep = barstate.isconfirmed and rangeValid and high > rangeHigh and close < rangeHigh
+
+var bool pendingLong = false
+var bool pendingShort = false
+var int pendingLongBar = na
+var int pendingShortBar = na
+var float pendingLongSweepLow = na
+var float pendingShortSweepHigh = na
+var float pendingLongBreakLevel = na
+var float pendingShortBreakLevel = na
+var float pendingLongRangeHigh = na
+var float pendingLongMidRange = na
+var float pendingShortRangeLow = na
+var float pendingShortMidRange = na
+var int lastLongSignalBar = na
+var int lastShortSignalBar = na
+
+if longSweep
+    pendingLong := true
+    pendingShort := false
+    pendingLongBar := bar_index
+    pendingLongSweepLow := low
+    pendingLongBreakLevel := lastInternalSwingHigh
+    pendingLongRangeHigh := rangeHigh
+    pendingLongMidRange := midRange
+
+if shortSweep
+    pendingShort := true
+    pendingLong := false
+    pendingShortBar := bar_index
+    pendingShortSweepHigh := high
+    pendingShortBreakLevel := lastInternalSwingLow
+    pendingShortRangeLow := rangeLow
+    pendingShortMidRange := midRange
+
+longSetupExpired = pendingLong and not na(pendingLongBar) and bar_index - pendingLongBar > setupExpiryBars
+shortSetupExpired = pendingShort and not na(pendingShortBar) and bar_index - pendingShortBar > setupExpiryBars
+
+if longSetupExpired
+    pendingLong := false
+
+if shortSetupExpired
+    pendingShort := false
+
+longStructureBreak = barstate.isconfirmed and pendingLong and not na(pendingLongBreakLevel) and close > pendingLongBreakLevel
+shortStructureBreak = barstate.isconfirmed and pendingShort and not na(pendingShortBreakLevel) and close < pendingShortBreakLevel
+
+longCooldownReady = na(lastLongSignalBar) or bar_index - lastLongSignalBar > signalCooldownBars
+shortCooldownReady = na(lastShortSignalBar) or bar_index - lastShortSignalBar > signalCooldownBars
+longStructureOk = not requireStructureBreak or longStructureBreak
+shortStructureOk = not requireStructureBreak or shortStructureBreak
+longReclaimOk = rangeValid and close > rangeLow
+shortReclaimOk = rangeValid and close < rangeHigh
+longCandleOk = close > open and (not requireStrongCandle or strongBullish)
+shortCandleOk = close < open and (not requireStrongCandle or strongBearish)
+
+longSignal = barstate.isconfirmed and pendingLong and longReclaimOk and longCandleOk and longStructureOk and not nearMid and longCooldownReady
+shortSignal = barstate.isconfirmed and pendingShort and shortReclaimOk and shortCandleOk and shortStructureOk and not nearMid and shortCooldownReady
 
 longEntry = close
-longSl = low
-longTp1 = midRange
-longTp2 = rangeHigh
-longRisk = math.max(longEntry - longSl, syminfo.mintick)
-longReward = math.max(longTp1 - longEntry, syminfo.mintick)
-longRr = longReward / longRisk
+longSL = pendingLongSweepLow
+longTP1 = pendingLongMidRange
+longTP2 = pendingLongRangeHigh
+longRisk = math.max(longEntry - longSL, syminfo.mintick)
+longReward = math.max(longTP1 - longEntry, syminfo.mintick)
+longRR = longReward / longRisk
 
 shortEntry = close
-shortSl = high
-shortTp1 = midRange
-shortTp2 = rangeLow
-shortRisk = math.max(shortSl - shortEntry, syminfo.mintick)
-shortReward = math.max(shortEntry - shortTp1, syminfo.mintick)
-shortRr = shortReward / shortRisk
+shortSL = pendingShortSweepHigh
+shortTP1 = pendingShortMidRange
+shortTP2 = pendingShortRangeLow
+shortRisk = math.max(shortSL - shortEntry, syminfo.mintick)
+shortReward = math.max(shortEntry - shortTP1, syminfo.mintick)
+shortRR = shortReward / shortRisk
 
 plot(rangeHigh, "Range High", color=color.new(color.red, 0), linewidth=2, style=plot.style_linebr)
 plot(midRange, "Mid Range", color=color.new(color.gray, 0), linewidth=1, style=plot.style_linebr)
 plot(rangeLow, "Range Low", color=color.new(color.green, 0), linewidth=2, style=plot.style_linebr)
-plot(emaFast, "EMA 10", color=color.new(color.aqua, 0), linewidth=2)
-plot(emaSlow, "EMA 55", color=color.new(color.orange, 0), linewidth=2)
+plot(lastInternalSwingHigh, "Internal Swing High", color=color.new(color.red, 65), linewidth=1, style=plot.style_circles)
+plot(lastInternalSwingLow, "Internal Swing Low", color=color.new(color.green, 65), linewidth=1, style=plot.style_circles)
+plot(pendingLong ? pendingLongBreakLevel : na, "Pending LONG Break Level", color=color.new(color.green, 25), linewidth=1, style=plot.style_linebr)
+plot(pendingShort ? pendingShortBreakLevel : na, "Pending SHORT Break Level", color=color.new(color.red, 25), linewidth=1, style=plot.style_linebr)
 
-plotshape(showSignals and longSignal, title="LONG Signal", style=shape.labelup, text="LONG", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.small)
-plotshape(showSignals and shortSignal, title="SHORT Signal", style=shape.labeldown, text="SHORT", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.small)
+plotshape(showSignals and longSweep, title="LONG Sweep", style=shape.triangleup, text="SWEEP", color=color.new(color.green, 35), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showSignals and shortSweep, title="SHORT Sweep", style=shape.triangledown, text="SWEEP", color=color.new(color.red, 35), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showSignals and longSignal, title="ENTRY LONG", style=shape.labelup, text="LONG", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.small)
+plotshape(showSignals and shortSignal, title="ENTRY SHORT", style=shape.labeldown, text="SHORT", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.small)
 
 var string activeSide = ""
 var float activeEntry = na
-var float activeSl = na
-var float activeTp1 = na
-var float activeTp2 = na
-var float activeRr = na
-var bool activeTp1Done = false
+var float activeSL = na
+var float activeTP1 = na
+var float activeTP2 = na
+var float activeRR = na
+var bool activeTP1Done = false
 
 isActiveLong = activeSide == "LONG"
 isActiveShort = activeSide == "SHORT"
 
-longTp1Hit = barstate.isconfirmed and isActiveLong and not activeTp1Done and high >= activeTp1
-shortTp1Hit = barstate.isconfirmed and isActiveShort and not activeTp1Done and low <= activeTp1
-longTp2Hit = barstate.isconfirmed and isActiveLong and high >= activeTp2
-shortTp2Hit = barstate.isconfirmed and isActiveShort and low <= activeTp2
-longSlHit = barstate.isconfirmed and isActiveLong and low <= activeSl
-shortSlHit = barstate.isconfirmed and isActiveShort and high >= activeSl
+longTP1Hit = barstate.isconfirmed and isActiveLong and not activeTP1Done and high >= activeTP1
+shortTP1Hit = barstate.isconfirmed and isActiveShort and not activeTP1Done and low <= activeTP1
+longTP2Hit = barstate.isconfirmed and isActiveLong and high >= activeTP2
+shortTP2Hit = barstate.isconfirmed and isActiveShort and low <= activeTP2
+longSLHit = barstate.isconfirmed and isActiveLong and low <= activeSL
+shortSLHit = barstate.isconfirmed and isActiveShort and high >= activeSL
 
-exitLong = barstate.isconfirmed and isActiveLong and not longSlHit and not longTp2Hit and (shortSignal or close < emaFast and rsi > 55 or close >= midRange and strongBearish)
-exitShort = barstate.isconfirmed and isActiveShort and not shortSlHit and not shortTp2Hit and (longSignal or close > emaFast and rsi < 45 or close <= midRange and strongBullish)
+exitLong = barstate.isconfirmed and isActiveLong and not longSLHit and not longTP2Hit and not na(lastInternalSwingLow) and close < lastInternalSwingLow
+exitShort = barstate.isconfirmed and isActiveShort and not shortSLHit and not shortTP2Hit and not na(lastInternalSwingHigh) and close > lastInternalSwingHigh
 
-plotshape(showSignals and longTp1Hit, title="LONG TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
-plotshape(showSignals and shortTp1Hit, title="SHORT TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
-plotshape(showSignals and longTp2Hit, title="LONG TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
-plotshape(showSignals and shortTp2Hit, title="SHORT TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
-plotshape(showSignals and longSlHit, title="LONG SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
-plotshape(showSignals and shortSlHit, title="SHORT SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showSignals and longTP1Hit, title="LONG TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showSignals and shortTP1Hit, title="SHORT TP1", style=shape.circle, text="TP1", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showSignals and longTP2Hit, title="LONG TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
+plotshape(showSignals and shortTP2Hit, title="SHORT TP2", style=shape.diamond, text="TP2", color=color.new(color.green, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showSignals and longSLHit, title="LONG SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.belowbar, size=size.tiny)
+plotshape(showSignals and shortSLHit, title="SHORT SL", style=shape.xcross, text="SL", color=color.new(color.red, 0), textcolor=color.white, location=location.abovebar, size=size.tiny)
 plotshape(showSignals and exitLong, title="EXIT LONG", style=shape.labeldown, text="EXIT", color=color.new(color.yellow, 0), textcolor=color.black, location=location.abovebar, size=size.tiny)
 plotshape(showSignals and exitShort, title="EXIT SHORT", style=shape.labelup, text="EXIT", color=color.new(color.yellow, 0), textcolor=color.black, location=location.belowbar, size=size.tiny)
 
@@ -100,69 +190,60 @@ numberString(value) =>
     str.tostring(value, "#.##")
 
 buildPayload(signalType, side, entry, sl, tp1, tp2, exitPrice, rr, reason) =>
-    "{" +
-      "\"secret\":\"" + secret + "\"," +
-      "\"symbol\":\"" + syminfo.ticker + "\"," +
-      "\"timeframe\":\"" + timeframe.period + "\"," +
-      "\"type\":\"" + signalType + "\"," +
-      "\"side\":\"" + side + "\"," +
-      "\"entry\":\"" + priceString(entry) + "\"," +
-      "\"sl\":\"" + priceString(sl) + "\"," +
-      "\"tp1\":\"" + priceString(tp1) + "\"," +
-      "\"tp2\":\"" + priceString(tp2) + "\"," +
-      "\"exit\":\"" + priceString(exitPrice) + "\"," +
-      "\"rr\":\"" + numberString(rr) + "\"," +
-      "\"reason\":\"" + reason + "\"" +
-    "}"
+    "{\"secret\":\"" + secret + "\",\"symbol\":\"" + syminfo.ticker + "\",\"timeframe\":\"" + timeframe.period + "\",\"type\":\"" + signalType + "\",\"side\":\"" + side + "\",\"entry\":\"" + priceString(entry) + "\",\"sl\":\"" + priceString(sl) + "\",\"tp1\":\"" + priceString(tp1) + "\",\"tp2\":\"" + priceString(tp2) + "\",\"exit\":\"" + priceString(exitPrice) + "\",\"rr\":\"" + numberString(rr) + "\",\"reason\":\"" + reason + "\"}"
 
 if longSignal
     activeSide := "LONG"
     activeEntry := longEntry
-    activeSl := longSl
-    activeTp1 := longTp1
-    activeTp2 := longTp2
-    activeRr := longRr
-    activeTp1Done := false
-    alert(buildPayload("ENTRY_LONG", "LONG", longEntry, longSl, longTp1, longTp2, longEntry, longRr, "Liquidity sweep below range low, discount reclaim, RSI or bullish impulse, momentum recovery."), alert.freq_once_per_bar_close)
+    activeSL := longSL
+    activeTP1 := longTP1
+    activeTP2 := longTP2
+    activeRR := longRR
+    activeTP1Done := false
+    pendingLong := false
+    lastLongSignalBar := bar_index
+    alert(buildPayload("ENTRY_LONG", "LONG", longEntry, longSL, longTP1, longTP2, longEntry, longRR, "Price swept range low, reclaimed the range, and broke the last internal swing high."), alert.freq_once_per_bar_close)
 
 if shortSignal
     activeSide := "SHORT"
     activeEntry := shortEntry
-    activeSl := shortSl
-    activeTp1 := shortTp1
-    activeTp2 := shortTp2
-    activeRr := shortRr
-    activeTp1Done := false
-    alert(buildPayload("ENTRY_SHORT", "SHORT", shortEntry, shortSl, shortTp1, shortTp2, shortEntry, shortRr, "Liquidity sweep above range high, premium rejection, RSI or bearish impulse, momentum loss."), alert.freq_once_per_bar_close)
+    activeSL := shortSL
+    activeTP1 := shortTP1
+    activeTP2 := shortTP2
+    activeRR := shortRR
+    activeTP1Done := false
+    pendingShort := false
+    lastShortSignalBar := bar_index
+    alert(buildPayload("ENTRY_SHORT", "SHORT", shortEntry, shortSL, shortTP1, shortTP2, shortEntry, shortRR, "Price swept range high, reclaimed the range, and broke the last internal swing low."), alert.freq_once_per_bar_close)
 
-if longTp1Hit
-    activeTp1Done := true
-    alert(buildPayload("TP1_HIT", "LONG", activeEntry, activeSl, activeTp1, activeTp2, activeTp1, activeRr, "LONG TP1 reached at mid range."), alert.freq_once_per_bar_close)
+if longTP1Hit
+    activeTP1Done := true
+    alert(buildPayload("TP1_HIT", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeTP1, activeRR, "LONG TP1 touched at mid range."), alert.freq_once_per_bar_close)
 
-if shortTp1Hit
-    activeTp1Done := true
-    alert(buildPayload("TP1_HIT", "SHORT", activeEntry, activeSl, activeTp1, activeTp2, activeTp1, activeRr, "SHORT TP1 reached at mid range."), alert.freq_once_per_bar_close)
+if shortTP1Hit
+    activeTP1Done := true
+    alert(buildPayload("TP1_HIT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeTP1, activeRR, "SHORT TP1 touched at mid range."), alert.freq_once_per_bar_close)
 
-if longTp2Hit
-    alert(buildPayload("TP2_HIT", "LONG", activeEntry, activeSl, activeTp1, activeTp2, activeTp2, activeRr, "LONG TP2 reached at opposite range extreme."), alert.freq_once_per_bar_close)
+if longTP2Hit
+    alert(buildPayload("TP2_HIT", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeTP2, activeRR, "LONG TP2 touched at opposite range liquidity."), alert.freq_once_per_bar_close)
     activeSide := ""
 
-if shortTp2Hit
-    alert(buildPayload("TP2_HIT", "SHORT", activeEntry, activeSl, activeTp1, activeTp2, activeTp2, activeRr, "SHORT TP2 reached at opposite range extreme."), alert.freq_once_per_bar_close)
+if shortTP2Hit
+    alert(buildPayload("TP2_HIT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeTP2, activeRR, "SHORT TP2 touched at opposite range liquidity."), alert.freq_once_per_bar_close)
     activeSide := ""
 
-if longSlHit
-    alert(buildPayload("SL_HIT", "LONG", activeEntry, activeSl, activeTp1, activeTp2, activeSl, activeRr, "LONG stop loss touched after liquidity setup failed."), alert.freq_once_per_bar_close)
+if longSLHit
+    alert(buildPayload("SL_HIT", "LONG", activeEntry, activeSL, activeTP1, activeTP2, activeSL, activeRR, "LONG stop loss touched behind the sweep."), alert.freq_once_per_bar_close)
     activeSide := ""
 
-if shortSlHit
-    alert(buildPayload("SL_HIT", "SHORT", activeEntry, activeSl, activeTp1, activeTp2, activeSl, activeRr, "SHORT stop loss touched after liquidity setup failed."), alert.freq_once_per_bar_close)
+if shortSLHit
+    alert(buildPayload("SL_HIT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, activeSL, activeRR, "SHORT stop loss touched behind the sweep."), alert.freq_once_per_bar_close)
     activeSide := ""
 
 if exitLong
-    alert(buildPayload("EXIT_LONG", "LONG", activeEntry, activeSl, activeTp1, activeTp2, close, activeRr, "Suggested LONG exit due to momentum loss or bearish reversal near range objective."), alert.freq_once_per_bar_close)
+    alert(buildPayload("EXIT_LONG", "LONG", activeEntry, activeSL, activeTP1, activeTP2, close, activeRR, "Suggested LONG exit: price lost the latest internal swing low after entry."), alert.freq_once_per_bar_close)
     activeSide := ""
 
 if exitShort
-    alert(buildPayload("EXIT_SHORT", "SHORT", activeEntry, activeSl, activeTp1, activeTp2, close, activeRr, "Suggested SHORT exit due to momentum recovery or bullish reversal near range objective."), alert.freq_once_per_bar_close)
+    alert(buildPayload("EXIT_SHORT", "SHORT", activeEntry, activeSL, activeTP1, activeTP2, close, activeRR, "Suggested SHORT exit: price broke the latest internal swing high after entry."), alert.freq_once_per_bar_close)
     activeSide := ""

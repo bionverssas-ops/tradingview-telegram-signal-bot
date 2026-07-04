@@ -1,6 +1,8 @@
 require("dotenv").config();
 
 const express = require("express");
+const fs = require("fs");
+const path = require("path");
 const { sendTelegramMessage } = require("./telegram");
 
 const app = express();
@@ -12,12 +14,157 @@ const telegramChatId = process.env.TELEGRAM_CHAT_ID;
 const duplicateWindowMs = 15 * 60 * 1000;
 const recentEvents = new Map();
 const activeSignals = new Map();
+const statsCsvPath = process.env.STATS_CSV_PATH || path.join(__dirname, "stats.csv");
+const statsHeader = ["timestamp", "side", "entry", "sl", "tp1", "tp2", "resultado_final", "rr_realizado"];
 
 const signalTypes = new Set(["ENTRY_LONG", "ENTRY_SHORT", "EXIT_LONG", "EXIT_SHORT", "TP1_HIT", "TP2_HIT", "SL_HIT"]);
 const entryTypes = new Set(["ENTRY_LONG", "ENTRY_SHORT"]);
 const closeTypes = new Set(["EXIT_LONG", "EXIT_SHORT", "TP2_HIT", "SL_HIT"]);
 
 app.use(express.json({ limit: "64kb" }));
+
+function ensureStatsCsv() {
+  if (!fs.existsSync(statsCsvPath)) {
+    fs.writeFileSync(statsCsvPath, `${statsHeader.join(",")}\n`, "utf8");
+  }
+}
+
+function csvEscape(value) {
+  const text = value === undefined || value === null ? "" : String(value);
+
+  if (/[",\n\r]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+
+  return text;
+}
+
+function parseCsvLine(line) {
+  const values = [];
+  let current = "";
+  let inQuotes = false;
+
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    const next = line[index + 1];
+
+    if (char === '"' && inQuotes && next === '"') {
+      current += '"';
+      index += 1;
+      continue;
+    }
+
+    if (char === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+
+    if (char === "," && !inQuotes) {
+      values.push(current);
+      current = "";
+      continue;
+    }
+
+    current += char;
+  }
+
+  values.push(current);
+  return values;
+}
+
+function statsResultFor(payload) {
+  if (payload.type === "TP2_HIT") {
+    return {
+      resultadoFinal: "WIN",
+      rrRealizado: "2"
+    };
+  }
+
+  if (payload.type === "SL_HIT") {
+    return {
+      resultadoFinal: "LOSS",
+      rrRealizado: "-1"
+    };
+  }
+
+  if (payload.type === "EXIT_LONG" || payload.type === "EXIT_SHORT") {
+    return {
+      resultadoFinal: "EXIT",
+      rrRealizado: ""
+    };
+  }
+
+  return {
+    resultadoFinal: "",
+    rrRealizado: ""
+  };
+}
+
+function appendStatsEvent(payload) {
+  ensureStatsCsv();
+
+  const result = statsResultFor(payload);
+  const row = [
+    new Date().toISOString(),
+    payload.side,
+    payload.entry,
+    payload.sl,
+    payload.tp1,
+    payload.tp2,
+    result.resultadoFinal,
+    result.rrRealizado
+  ];
+
+  fs.appendFileSync(statsCsvPath, `${row.map(csvEscape).join(",")}\n`, "utf8");
+}
+
+function readStatsRows() {
+  ensureStatsCsv();
+
+  const content = fs.readFileSync(statsCsvPath, "utf8").trim();
+
+  if (!content) {
+    return [];
+  }
+
+  const lines = content.split(/\r?\n/);
+  const header = parseCsvLine(lines.shift() || "");
+
+  return lines
+    .filter(Boolean)
+    .map((line) => {
+      const values = parseCsvLine(line);
+      return header.reduce((row, key, index) => {
+        row[key] = values[index] || "";
+        return row;
+      }, {});
+    });
+}
+
+function calculateStats() {
+  const rows = readStatsRows();
+  const completedRows = rows.filter((row) => row.resultado_final === "WIN" || row.resultado_final === "LOSS");
+  const rrValues = completedRows
+    .map((row) => Number(row.rr_realizado))
+    .filter((value) => Number.isFinite(value));
+
+  const wins = completedRows.filter((row) => row.resultado_final === "WIN").length;
+  const losses = completedRows.filter((row) => row.resultado_final === "LOSS").length;
+  const totalTrades = wins + losses;
+  const grossWinR = rrValues.filter((value) => value > 0).reduce((sum, value) => sum + value, 0);
+  const grossLossR = Math.abs(rrValues.filter((value) => value < 0).reduce((sum, value) => sum + value, 0));
+  const averageRR = rrValues.length > 0 ? rrValues.reduce((sum, value) => sum + value, 0) / rrValues.length : 0;
+
+  return {
+    total_trades: totalTrades,
+    wins,
+    losses,
+    win_rate: totalTrades > 0 ? wins / totalTrades : 0,
+    average_rr: averageRR,
+    expectancy: averageRR,
+    profit_factor: grossLossR > 0 ? grossWinR / grossLossR : grossWinR > 0 ? null : 0
+  };
+}
 
 function cleanupDuplicates() {
   const now = Date.now();
@@ -197,6 +344,15 @@ app.get("/health", (_request, response) => {
   });
 });
 
+app.get("/stats", (_request, response) => {
+  try {
+    return response.json(calculateStats());
+  } catch (error) {
+    console.error(`[stats] Error: ${error.message}`);
+    return response.status(500).json({ ok: false, error: "Could not calculate stats" });
+  }
+});
+
 app.get("/telegram-updates", async (_request, response) => {
   try {
     if (!telegramBotToken) {
@@ -256,6 +412,7 @@ app.post("/webhook/tradingview", async (request, response) => {
     }
 
     const context = applySignalState(payload);
+    appendStatsEvent(payload);
     const message = formatSignalMessage(payload, context);
 
     await sendTelegramMessage({
